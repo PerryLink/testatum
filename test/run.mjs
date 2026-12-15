@@ -7,9 +7,12 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { gzipSync } from 'node:zlib'
+import { isValidSRI, parseTar, tarFileInventory, walkFiles } from '../testatum.mjs'
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url))
 const ROOT = dirname(TEST_DIR)
@@ -143,6 +146,95 @@ test('scan fixtures/malicious-postinstall: exit 1 / SC-03 FAIL; script not execu
   assert(/postinstall/.test(sc03.reason), 'postinstall not named in reason')
   assert(!existsSync(MARKER), 'postinstall command was executed (marker exists)')
   return 'FAIL SC-03; marker absent'
+})
+
+test('scan fixtures/invalid-lock-integrity: exit 1 / SC-07 FAIL on malformed SRI', () => {
+  const result = run(['scan', 'fixtures/invalid-lock-integrity', '--json'])
+  const report = parseReport(result, 1)
+  const sc07 = check('SC-07', 'FAIL', report)
+  assert(sc07, 'SC-07 is not FAIL for integrity "x"')
+  assert(/malformed integrity/.test(sc07.reason), `SC-07 reason does not mention malformed integrity: ${sc07.reason}`)
+  assert(sc07.evidence.malformed === 1 && sc07.evidence.missing === 0, 'malformed/missing evidence counts are wrong')
+  return 'FAIL SC-07; malformed integrity detected'
+})
+
+test('SRI shape validation rejects bogus tokens and accepts canonical digests', () => {
+  const valid512 = 'sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA=='
+  assert(isValidSRI(valid512), 'known-good sha512 SRI was rejected')
+  assert(isValidSRI('sha256-' + Buffer.alloc(32, 7).toString('base64')), 'canonical sha256 SRI was rejected')
+  assert(!isValidSRI('x'), '"x" was accepted as SRI')
+  assert(!isValidSRI('sha512-abc'), 'truncated sha512 digest was accepted')
+  assert(!isValidSRI('sha512-!!!!'), 'invalid base64 was accepted')
+  assert(!isValidSRI('md5-' + Buffer.alloc(16, 1).toString('base64')), 'unsupported md5 algorithm was accepted')
+  assert(!isValidSRI(''), 'empty string was accepted as SRI')
+  return 'valid sha512/sha256 accepted; malformed/unsupported tokens rejected'
+})
+
+test('parseTar bounds decompressed output and entry count', () => {
+  const bomb = gzipSync(Buffer.alloc(4096, 0))
+  let error = null
+  try {
+    parseTar(bomb, { maxOutputLength: 1024 })
+  } catch (caught) {
+    error = caught
+  }
+  assert(error && /uncompressed limit/.test(error.message), `gzip growth was not bounded: ${error?.message}`)
+
+  const header = (name) => {
+    const buffer = Buffer.alloc(512)
+    buffer.write(name, 0, 100, 'utf8')
+    buffer.write('0', 156, 1)
+    return buffer
+  }
+  const tarBytes = Buffer.concat([header('package/a'), header('package/b'), Buffer.alloc(1024)])
+  const small = parseTar(gzipSync(tarBytes), { maxOutputLength: 1024 * 1024 })
+  assert(small.entries.length === 2, `ordinary tar parsed ${small.entries.length} entries`)
+  let entryError = null
+  try {
+    parseTar(gzipSync(tarBytes), { maxOutputLength: 1024 * 1024, maxEntries: 1 })
+  } catch (caught) {
+    entryError = caught
+  }
+  assert(entryError && /more than 1 entries/.test(entryError.message), `entry cap was not enforced: ${entryError?.message}`)
+  return 'decompression cap enforced; small input still parses'
+})
+
+test('walkFiles sorts and only flags truncation when files are left over', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'testatum-walk-'))
+  try {
+    mkdirSync(join(tmp, 'a'))
+    mkdirSync(join(tmp, 'b'))
+    writeFileSync(join(tmp, 'z.txt'), 'z')
+    writeFileSync(join(tmp, 'a', 'c.txt'), 'c')
+    writeFileSync(join(tmp, 'b', 'd.txt'), 'd')
+    const full = walkFiles(tmp, 10)
+    assert(full.files.join(',') === 'a/c.txt,b/d.txt,z.txt', `files not sorted: ${full.files.join(',')}`)
+    assert(full.truncated === false, 'full walk flagged truncated')
+    const exact = walkFiles(tmp, 3)
+    assert(exact.files.length === 3 && exact.truncated === false, 'exact-cap walk flagged truncated')
+    const limited = walkFiles(tmp, 2)
+    assert(limited.files.length === 2 && limited.truncated === true, 'over-cap walk not truncated')
+    assert(limited.files.join(',') === [...limited.files].sort().join(','), `truncated walk not sorted: ${limited.files.join(',')}`)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+  return 'sorted on every path; truncated only above the cap'
+})
+
+test('tarFileInventory sorts and only flags truncation when files are left over', () => {
+  const tar = {
+    buffer: Buffer.alloc(0),
+    entries: [
+      { type: '0', name: 'package/b.txt', dataStart: 0, size: 0 },
+      { type: '0', name: 'package/a.txt', dataStart: 0, size: 0 },
+    ],
+  }
+  const full = tarFileInventory(tar, 2)
+  assert(full.files.map((item) => item.path).join(',') === 'a.txt,b.txt', 'tar inventory not sorted')
+  assert(full.truncated === false, 'exact-cap tar inventory flagged truncated')
+  const limited = tarFileInventory(tar, 1)
+  assert(limited.files.length === 1 && limited.truncated === true, 'over-cap tar inventory not truncated')
+  return 'tar inventory sorted; truncation only above the cap'
 })
 
 test('scan dsh-permission-rules@0.8.0: exit 1 / prepare + missing capabilities', () => {

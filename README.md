@@ -1,10 +1,11 @@
-# testatum v0.2 (local prototype)
+# testatum v0.2 (experimental prototype)
 
 Single-file, zero-runtime-dependency supply-chain checker for DSH plugin artifacts.
-Built from `artifacts/supply-chain-baseline.md` (v0.1.0-draft, 2026-11-14).
+The baseline requirements are listed by `testatum policy` and referenced as
+`SC-xx` in every report.
 
-npm: **`testatum@0.1.0` is live** — `npx testatum ...`. **v0.2.0 is local only**:
-this prototype has **not** been published, and no git tag was created.
+npm: **`testatum@0.2.0` is live** — `npx testatum ...` (`latest` = `0.2.0`).
+v0.2.0 is published and tagged (`v0.2.0`); it remains a prototype.
 
 **Experimental. Not a security gate.** testatum performs static inspection, local
 SBOM generation and an unsigned OSV advisory lookup. It does **not** verify
@@ -34,7 +35,7 @@ failures).
 
 | Command | What it checks |
 |---|---|
-| `scan <pkg\|dir>` | tarball/local manifest, `scripts` (`preinstall`/`install`/`postinstall`/`prepare`), `files`, `dsh.capabilities`, `binding.gyp`, lockfile integrity (dir) or `dist.integrity` + tarball SHA-512/SHA-1 (npm) |
+| `scan <pkg\|dir>` | tarball/local manifest, `scripts` (`preinstall`/`install`/`postinstall`/`prepare`), `files`, `dsh.capabilities`, `binding.gyp`, lockfile `integrity` fields (dir; SRI shape only) or `dist.integrity` + tarball SHA-512/SHA-1 (npm) |
 | `verify <pkg>` | `dist.integrity`/`shasum` and tarball digest, registry-signature **presence**, npm-attestation **presence**. Every signature/provenance check stays `UNKNOWN`; presence is never promoted to `PASS` |
 | `sbom <pkg\|dir>` | emits a local **CycloneDX 1.5** document: root component name/version/purl/hashes, dependency components (version/hash/license where resolvable), SHA-256 file-inventory digest and file count. `--cdx` prints only the document |
 | `revocation <pkg@version>` | POSTs an exact package+version to the public **OSV** `/v1/query` API. No active advisories → `PASS`; advisories → `FAIL`; network/API failure → `UNKNOWN`. Results are never cached |
@@ -99,6 +100,8 @@ Existing fields (`schema`, `tool`, `command`, `target`, `generatedAt`, `verdict`
 
 - Package code and lifecycle scripts are never executed.
 - Tarballs are gunzipped and parsed in memory; nothing is extracted to disk.
+  Decompression is bounded (32 MiB compressed input, 128 MiB decompressed,
+  50,000 tar entries); exceeding a bound is reported as a tarball parse error.
 - `sbom` only reads bytes and hashes them; `verify` only reads registry metadata,
   tarballs and the attestation endpoint.
 - `revocation` sends only `{package:{name,ecosystem:"npm"},version}` to OSV.
@@ -111,9 +114,11 @@ Existing fields (`schema`, `tool`, `command`, `target`, `generatedAt`, `verdict`
 npm test
 ```
 
-20 end-to-end tests, including clean/malicious/locked local fixtures and the real
-`dsh-auto-review@0.15.1` package. Requires network for npm tarballs and OSV.
-Tested with Node v24.22.1 (Linux/WSL). `engines` declares Node >= 20.
+25 tests: end-to-end CLI cases (including clean/malicious/locked/invalid-lock
+fixtures and the real `dsh-auto-review@0.15.1` package) plus unit checks for SRI
+validation and the tarball/file-inventory bounds. Requires network for npm
+tarballs and OSV. Tested with Node v24.22.1 (Linux/WSL). `engines` declares
+Node >= 20.
 
 ## Limitations
 
@@ -123,15 +128,22 @@ Tested with Node v24.22.1 (Linux/WSL). `engines` declares Node >= 20.
   advisory lookup and can change between invocations.
 - SBOMs are local and unsigned; npm-tarball dependency graphs are not resolved
   transitively, so coverage is often `partial`.
+- `SC-07` in directory mode checks that npm lockfile dependency entries carry
+  well-formed SRI `integrity` values (`sha1`/`sha256`/`sha384`/`sha512-<base64>`
+  with the digest length the algorithm requires). It does not re-hash installed
+  package contents, so a syntactically valid but wrong digest is not detected.
+  pnpm/yarn lockfile checks remain heuristic field counts.
 - Capability checks are declaration-level only (no AST/runtime observation).
 - No reproducible-build check, no install audit log, no host/CLI integration.
 
 ## Files
 
+Repository files (the npm tarball ships only `testatum.mjs`, `README.md` and
+`LICENSE`; tests and fixtures require a source checkout):
+
 - `testatum.mjs` — the single-file CLI
-- `test/run.mjs` — 20 end-to-end tests
+- `test/run.mjs` — 25 tests
 - `fixtures/clean-minimal/` — negative control
 - `fixtures/malicious-postinstall/` — positive control (never executed)
 - `fixtures/locked-deps/` — SBOM fixture with a pinned `left-pad@1.3.0` integrity hash
-- `/mnt/d/Projects/dsh/deepseek-community-hub/artifacts/testatum-v0.1.md` — v0.1 report
-- `/mnt/d/Projects/dsh/deepseek-community-hub/artifacts/testatum-v0.2.md` — v0.2 report
+- `fixtures/invalid-lock-integrity/` — positive control with a malformed `integrity: "x"`

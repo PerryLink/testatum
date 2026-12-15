@@ -1,0 +1,17 @@
+{
+  "name": "testatum-fixture-invalid-integrity",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Positive-control fixture: the lockfile entry carries a malformed SRI integrity value.",
+  "main": "index.js",
+  "files": [
+    "index.js"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "capabilities": [
+      "tools:register"
+    ]
+  }
+}

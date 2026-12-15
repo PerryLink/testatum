@@ -15,8 +15,9 @@
  */
 
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, join, resolve, sep } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 
 const VERSION = '0.2.0'
@@ -26,6 +27,8 @@ const OSV_API = process.env.TESTATUM_OSV_API || 'https://api.osv.dev/v1/query'
 const CDX_SPEC_VERSION = '1.5'
 const CDX_SCHEMA = 'http://cyclonedx.org/schema/bom-1.5.schema.json'
 const MAX_TARBALL_BYTES = 32 * 1024 * 1024
+const MAX_TAR_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
+const MAX_TAR_ENTRIES = 50_000
 const MAX_JSON_BYTES = 8 * 1024 * 1024
 const FETCH_TIMEOUT_MS = 30_000
 const MAX_SBOM_FILES = 20_000
@@ -34,6 +37,29 @@ const MAX_SBOM_COMPONENTS = 2_000
 
 const LIFECYCLE = ['preinstall', 'install', 'postinstall', 'prepare']
 const LOCKFILES = ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb']
+
+// SRI digest sizes in bytes for the algorithms npm lockfiles use. Values such as
+// "x" or "sha512-abc" are not valid SRI and must not count as pinned.
+const SRI_DIGEST_BYTES = { sha1: 20, sha256: 32, sha384: 48, sha512: 64 }
+
+function isValidSRI(value) {
+  if (typeof value !== 'string') return false
+  const tokens = value.trim().split(/\s+/).filter(Boolean)
+  if (!tokens.length) return false
+  return tokens.every((token) => {
+    const dash = token.indexOf('-')
+    if (dash <= 0) return false
+    const algorithm = token.slice(0, dash)
+    const digest = token.slice(dash + 1)
+    const expectedBytes = SRI_DIGEST_BYTES[algorithm]
+    if (!expectedBytes) return false
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(digest)) return false
+    const decoded = Buffer.from(digest, 'base64')
+    if (decoded.length !== expectedBytes) return false
+    // Reject non-canonical padding/garbage that Buffer.from would silently accept.
+    return decoded.toString('base64').replace(/=+$/, '') === digest.replace(/=+$/, '')
+  })
+}
 
 // Partial closed set. Unknown-but-well-formed IDs are reported as UNKNOWN rather
 // than silently promoted to PASS; v0.2 does not claim the set is authoritative.
@@ -295,14 +321,27 @@ function parsePaxRecords(buffer) {
   return records
 }
 
-function parseTar(gzipped) {
-  const buffer = gunzipSync(gzipped)
+function parseTar(gzipped, options = {}) {
+  const maxOutputLength = options.maxOutputLength ?? MAX_TAR_UNCOMPRESSED_BYTES
+  const maxEntries = options.maxEntries ?? MAX_TAR_ENTRIES
+  let buffer
+  try {
+    buffer = gunzipSync(gzipped, { maxOutputLength })
+  } catch (error) {
+    if (error?.code === 'ERR_BUFFER_TOO_LARGE') {
+      throw new Error(`tarball expands beyond the ${maxOutputLength}-byte uncompressed limit`)
+    }
+    throw error
+  }
   const entries = []
   let offset = 0
   let longName = null
   let paxPath = null
 
   while (offset + 512 <= buffer.length) {
+    if (entries.length >= maxEntries) {
+      throw new Error(`tarball has more than ${maxEntries} entries`)
+    }
     const header = buffer.subarray(offset, offset + 512)
     if (header.every((byte) => byte === 0)) break
 
@@ -380,11 +419,11 @@ function tarFileInventory(tar, maxFiles = MAX_SBOM_FILES) {
     if (entry.type !== '0' && entry.type !== '7') continue
     const relative = normalizeTarPath(entry.name)
     if (!relative) continue
-    const data = tar.buffer.subarray(entry.dataStart, Math.min(entry.dataStart + entry.size, tar.buffer.length))
-    files.set(relative, { path: relative, size: data.length, sha256: sha256Hex(data) })
     if (files.size >= maxFiles) {
       return { files: [...files.values()].sort((a, b) => a.path.localeCompare(b.path)), truncated: true }
     }
+    const data = tar.buffer.subarray(entry.dataStart, Math.min(entry.dataStart + entry.size, tar.buffer.length))
+    files.set(relative, { path: relative, size: data.length, sha256: sha256Hex(data) })
   }
   return { files: [...files.values()].sort((a, b) => a.path.localeCompare(b.path)), truncated: false }
 }
@@ -455,11 +494,12 @@ function walkFiles(root, maxFiles = 20_000) {
       if (entry.isDirectory()) {
         if (!skip.has(entry.name)) stack.push(relative)
       } else if (entry.isFile()) {
-        files.push(relative.split(sep).join('/'))
         if (files.length >= maxFiles) {
           truncated = true
+          files.sort()
           return { files, truncated }
         }
+        files.push(relative.split(sep).join('/'))
       }
     }
   }
@@ -607,6 +647,7 @@ function checkNpmLockfile(dir, name, text, evidence) {
   const lock = JSON.parse(text)
   evidence.lockfileVersion = lock.lockfileVersion ?? null
   const missing = []
+  const malformed = []
   let entries = 0
   let skipped = 0
 
@@ -621,12 +662,14 @@ function checkNpmLockfile(dir, name, text, evidence) {
       }
       entries += 1
       if (typeof value?.integrity !== 'string' || !value.integrity) missing.push(key)
+      else if (!isValidSRI(value.integrity)) malformed.push(key)
     }
   } else if (isObject(lock.dependencies)) {
     const visit = (dependencies) => {
       for (const [key, value] of Object.entries(dependencies || {})) {
         entries += 1
         if (typeof value?.integrity !== 'string' || !value.integrity) missing.push(key)
+        else if (!isValidSRI(value.integrity)) malformed.push(key)
         if (isObject(value?.dependencies)) visit(value.dependencies)
       }
     }
@@ -639,10 +682,13 @@ function checkNpmLockfile(dir, name, text, evidence) {
   Object.assign(evidence, {
     file: name,
     entries,
-    covered: entries - missing.length,
+    covered: entries - missing.length - malformed.length,
     missing: missing.length,
+    malformed: malformed.length,
     skippedLocalLinks: skipped,
     missingSample: missing.slice(0, 5),
+    malformedSample: malformed.slice(0, 5),
+    integrityFormat: 'sri',
   })
   if (entries === 0) {
     return makeCheck('SC-07', 'dependency lockfile integrity', 'PASS',
@@ -652,8 +698,12 @@ function checkNpmLockfile(dir, name, text, evidence) {
     return makeCheck('SC-07', 'dependency lockfile integrity', 'FAIL',
       `${missing.length}/${entries} dependency entries lack integrity (e.g. ${missing.slice(0, 3).join(', ')})`, evidence)
   }
+  if (malformed.length) {
+    return makeCheck('SC-07', 'dependency lockfile integrity', 'FAIL',
+      `${malformed.length}/${entries} dependency entries have malformed integrity (SRI expected, e.g. ${malformed.slice(0, 3).join(', ')})`, evidence)
+  }
   return makeCheck('SC-07', 'dependency lockfile integrity', 'PASS',
-    `all ${entries} dependency entries carry integrity`, evidence)
+    `all ${entries} dependency entries carry SRI-formatted integrity (shape checked, not re-hashed against installed contents)`, evidence)
 }
 
 function checkPnpmLockfile(dir, name, text, evidence) {
@@ -2074,11 +2124,26 @@ async function main(argv) {
   return 2
 }
 
-main(process.argv.slice(2))
-  .then((code) => {
-    process.exitCode = code
-  })
-  .catch((error) => {
-    console.error(`testatum: ${error?.stack || error}`)
-    process.exitCode = 2
-  })
+const invokedDirectly = (() => {
+  const entry = process.argv[1]
+  if (!entry) return false
+  try {
+    return pathToFileURL(realpathSync(entry)).href === import.meta.url
+  } catch {
+    return false
+  }
+})()
+
+if (invokedDirectly) {
+  main(process.argv.slice(2))
+    .then((code) => {
+      process.exitCode = code
+    })
+    .catch((error) => {
+      console.error(`testatum: ${error?.stack || error}`)
+      process.exitCode = 2
+    })
+}
+
+// Exported for the in-repo test suite; the CLI itself is still a single file.
+export { checkNpmLockfile, filesDigest, isValidSRI, parseTar, tarFileInventory, walkFiles }
