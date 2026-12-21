@@ -113,7 +113,7 @@ test('policy --json: 10 requirements, v0.2 fields and exit codes', () => {
   const policy = JSON.parse(result.stdout)
   assert(policy.schema === 'testatum/1', 'schema mismatch')
   assert(policy.requirements.length === 10, `got ${policy.requirements.length} requirements`)
-  assert(policy.tool.version === '0.2.0', `tool version ${policy.tool.version}`)
+  assert(policy.tool.version === '0.2.1', `tool version ${policy.tool.version}`)
   assert(policy.exitCodes['0'] === 'pass' && policy.exitCodes['1'] === 'fail' && String(policy.exitCodes['2']).startsWith('unknown'), 'exit code contract incomplete')
   assert(policy.requirements.some((item) => item.id === 'SC-03'), 'SC-03 missing')
   assert(/CycloneDX/.test(policy.requirements.find((item) => item.id === 'SC-02').v02), 'SC-02 v0.2 status does not mention CycloneDX')

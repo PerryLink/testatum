@@ -4,8 +4,8 @@ Single-file, zero-runtime-dependency supply-chain checker for DSH plugin artifac
 The baseline requirements are listed by `testatum policy` and referenced as
 `SC-xx` in every report.
 
-npm: **`testatum@0.2.0` is live** — `npx testatum ...` (`latest` = `0.2.0`).
-v0.2.0 is published and tagged (`v0.2.0`); it remains a prototype.
+npm: **`testatum@0.2.1` is live** — `npx testatum ...` (`latest` = `0.2.1`).
+v0.2.1 is published and tagged (`v0.2.1`); it remains a prototype.
 
 **Experimental. Not a security gate.** testatum performs static inspection, local
 SBOM generation and an unsigned OSV advisory lookup. It does **not** verify
