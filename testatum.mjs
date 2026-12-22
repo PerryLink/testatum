@@ -20,7 +20,7 @@ import { basename, join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 
-const VERSION = '0.2.1'
+const VERSION = '0.2.2'
 const SCHEMA = 'testatum/1'
 const REGISTRY = (process.env.TESTATUM_REGISTRY || 'https://registry.npmjs.org').replace(/\/+$/, '')
 const OSV_API = process.env.TESTATUM_OSV_API || 'https://api.osv.dev/v1/query'
